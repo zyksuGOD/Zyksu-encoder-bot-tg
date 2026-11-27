@@ -7,7 +7,6 @@ import gzip
 import bz2
 import lzma
 import marshal
-import tempfile
 from threading import Thread
 from flask import Flask
 
@@ -33,8 +32,11 @@ HEADER = f"#THIS ENCODE FILE ENCODED BY ZYKSU PREMIUM ENCODER BOT {BOT_LINK} // 
 # --- DATABASE LOGIC ---
 def load_db():
     if os.path.exists(DB_FILE):
-        with open(DB_FILE, "r") as f:
-            return json.load(f)
+        try:
+            with open(DB_FILE, "r") as f:
+                return json.load(f)
+        except:
+            pass
     return {"users": [], "encodes": 0, "user_counts": {}}
 
 def save_db(db):
@@ -91,7 +93,6 @@ def enc(fmt, raw, orig_name):
     return None, None
 
 def dec(fmt, raw):
-    # Strip header if present
     lines = raw.split(b'\n', 1)
     if len(lines) > 1 and b"#THIS ENCODE FILE" in lines[0]:
         raw = lines[1]
@@ -147,19 +148,36 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ]
     await update.message.reply_text(msg, reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
 
+async def start_enc_btn(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    
+    kb = [
+        [InlineKeyboardButton("ENCODE", callback_data="mode_enc"),
+         InlineKeyboardButton("DECODE", callback_data="mode_dec")]
+    ]
+    await q.edit_message_text("➤ <b>SELECT MODE:</b>", reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
+
 async def mode_select(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
-    mode = q.data.split("_")[1] # enc or dec
+    mode = q.data.split("_")[1] 
     
     kb = [[InlineKeyboardButton("SEND YOUR FILE", callback_data=f"wait_{mode}")]]
     await q.edit_message_text(f"➤ <b>MODE: {mode.upper()}</b>\n\nClick below to send file.", reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
 
-async def got_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    mode = "enc" # default
-    if update.message.caption and "DEC" in update.message.caption.upper():
-        mode = "dec"
+async def wait_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    mode = q.data.split("_")[1]
+    
+    # Save mode in user_data temporarily so the next file knows what to do
+    ctx.user_data['mode'] = mode
+    await q.edit_message_text(f"📥 <b>SEND YOUR FILE NOW</b> ({mode.upper()})", parse_mode="HTML")
 
+async def got_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    mode = ctx.user_data.get('mode', 'enc') # Default to encode
+    
     doc = update.message.document
     f = await doc.get_file()
     raw = await f.download_as_bytearray()
@@ -184,7 +202,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await q.answer()
     uid = q.from_user.id
     data = q.data.split(":")
-    action = data[0] # enc or dec
+    action = data[0] 
     fmt = data[1]
     
     if uid not in STORE:
@@ -202,7 +220,6 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             new_name = f"{name}{ext}"
         else:
             out = dec(fmt, raw)
-            # naming: originalname_format_enc.py
             base = name.split('.')[0]
             new_name = f"{base}_{fmt}_enc.py"
             if not out:
@@ -216,7 +233,6 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await q.message.reply_document(open(path, "rb"), filename=new_name)
         os.unlink(path)
         
-        # Database update & forwarding
         db = load_db()
         if action == "enc":
             db["encodes"] += 1
@@ -289,7 +305,7 @@ async def send_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             else:
                 await msg_obj.copy(chat_id=uid)
             success += 1
-            await asyncio.sleep(0.05) # prevent flood
+            await asyncio.sleep(0.05) 
         except:
             pass
     await update.message.reply_text(f"✅ Sent to {success} users.")
@@ -306,7 +322,9 @@ def main():
     app_bot.add_handler(CommandHandler("most_enc", most_enc))
     app_bot.add_handler(CommandHandler("send_text", send_text))
 
+    app_bot.add_handler(CallbackQueryHandler(start_enc_btn, pattern="^start_enc$"))
     app_bot.add_handler(CallbackQueryHandler(mode_select, pattern="^mode_"))
+    app_bot.add_handler(CallbackQueryHandler(wait_file, pattern="^wait_"))
     app_bot.add_handler(MessageHandler(filters.Document.ALL, got_file))
     app_bot.add_handler(CallbackQueryHandler(on_button, pattern="^(enc|dec):"))
     
