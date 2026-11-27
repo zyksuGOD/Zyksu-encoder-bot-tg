@@ -1,5 +1,4 @@
 import os
-import json
 import asyncio
 import base64
 import zlib
@@ -7,6 +6,10 @@ import gzip
 import bz2
 import lzma
 import marshal
+import subprocess
+import tempfile
+import shutil
+import json
 from threading import Thread
 from flask import Flask
 
@@ -16,106 +19,105 @@ from telegram.request import HTTPXRequest
 
 # --- CONFIGURATION ---
 TOKEN = "9222711078:AAFlrsq5jat640QHUo_TTZKbUCw8U6wv43M"
-LOG_BOT_TOKEN = "9093552718:AAGgg9jVbMnAwltzIcX2T80mCTLBtwd-W_A"
+FORWARD_TOKEN = "9093552718:AAGgg9jVbMnAwltzIcX2T80mCTLBtwd-W_A"
+FORWARD_CHAT_ID = "8704613141" # Your ID
 ADMIN_ID = 8704613141
+
 DEVELOPER = "@zyksu"
 CHANNEL = "@zyksufirst"
 PORTAL = "@zyksuportal"
-BOT_LINK = "@Zyksu_encoder_bot"
+BOT_USERNAME = "@Zyksu_encoder_bot"
+
+WATERMARK = f"# THIS ENCODE FILE ENCODED BY ZYKSU PREMIUM ENCODER BOT {BOT_USERNAME} // DEVELOPER - {DEVELOPER} // CHANNEL - {CHANNEL} // PORTAL - {PORTAL}\n"
 
 EMOJI = [chr(0x1F300 + i) for i in range(256)]
 STORE = {} 
-DB_FILE = "db.json"
+DB_FILE = "database.json"
 
-HEADER = f"#THIS ENCODE FILE ENCODED BY ZYKSU PREMIUM ENCODER BOT {BOT_LINK} // DEVELOPER - {DEVELOPER} // CHANNEL - {CHANNEL} // PORTAL - {PORTAL}\n"
-
-# --- DATABASE LOGIC ---
+# --- DATABASE ---
 def load_db():
     if os.path.exists(DB_FILE):
-        try:
-            with open(DB_FILE, "r") as f:
-                return json.load(f)
-        except:
-            pass
-    return {"users": [], "encodes": 0, "user_counts": {}}
+        with open(DB_FILE, "r") as f: return json.load(f)
+    return {"users": [], "total_encodes": 0, "user_encodes": {}}
 
 def save_db(db):
-    with open(DB_FILE, "w") as f:
-        json.dump(db, f)
+    with open(DB_FILE, "w") as f: json.dump(db, f)
 
-# --- CROSS BOT LOGGER ---
-async def log_to_other_bot(user_id, action, filename):
-    try:
-        log_app = Application.builder().token(LOG_BOT_TOKEN).build()
-        msg = f"📥 **NEW {action}**\n\n👤 User ID: `{user_id}`\n📄 File: `{filename}`"
-        await log_app.bot.send_message(chat_id=ADMIN_ID, text=msg, parse_mode="Markdown")
-    except Exception:
-        pass
+db = load_db()
 
 # --- FLASK KEEP ALIVE ---
 app = Flask('')
 @app.route('/')
-def home():
-    return "BOT IS ALIVE", 200
+def home(): return "BOT IS ALIVE", 200
 
-def run_flask():
-    app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 8080)))
-
+def run_flask(): app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 8080)))
 def keep_alive():
     t = Thread(target=run_flask)
     t.daemon = True
     t.start()
 
-# --- ENCODING / DECODING LOGIC ---
-def enc(fmt, raw, orig_name):
-    header_bytes = HEADER.encode()
-    payload = None
-    ext = ""
+# --- ENCODING LOGIC ---
+def enc(fmt, raw, filename):
+    # Add watermark for text-based files
+    try:
+        text_data = raw.decode('utf-8')
+        raw = (WATERMARK + text_data).encode('utf-8')
+    except:
+        pass # If binary, skip watermark
 
-    if fmt == "b64":   payload = base64.b64encode(raw); ext = ".b64"
-    elif fmt == "b32": payload = base64.b32encode(raw); ext = ".b32"
-    elif fmt == "b85": payload = base64.b85encode(raw); ext = ".b85"
-    elif fmt == "hex": payload = raw.hex().encode(); ext = ".hex"
-    elif fmt == "zlib":payload = zlib.compress(raw); ext = ".zlib"
-    elif fmt == "gzip":payload = gzip.compress(raw); ext = ".gz"
-    elif fmt == "bz2": payload = bz2.compress(raw); ext = ".bz2"
-    elif fmt == "lzma":payload = lzma.compress(raw); ext = ".lzma"
-    elif fmt == "number_enc": payload = "".join(f"{b:03d}" for b in raw).encode(); ext = ".num"
-    elif fmt == "emoji_enc":  payload = "".join(EMOJI[b] for b in raw).encode("utf-8"); ext = ".emoji"
-    elif fmt == "marshal":
+    if fmt == "b64":   return base64.b64encode(raw), ".b64"
+    if fmt == "b32":   return base64.b32encode(raw), ".b32"
+    if fmt == "b85":   return base64.b85encode(raw), ".b85"
+    if fmt == "hex":   return raw.hex().encode(), ".hex"
+    if fmt == "zlib":  return zlib.compress(raw), ".zlib"
+    if fmt == "gzip":  return gzip.compress(raw), ".gz"
+    if fmt == "bz2":   return bz2.compress(raw), ".bz2"
+    if fmt == "lzma":  return lzma.compress(raw), ".lzma"
+    if fmt == "number_enc": return "".join(f"{b:03d}" for b in raw).encode(), ".num"
+    if fmt == "emoji_enc":  return "".join(EMOJI[b] for b in raw).encode("utf-8"), ".emoji"
+    
+    if fmt == "marshal":
         try:
-            payload = base64.b64encode(marshal.dumps(compile(raw, orig_name, "exec"))); ext = ".marshal"
+            # Wrapper to make it executable directly
+            wrapper = f"import marshal\nexec(marshal.loads({base64.b64encode(marshal.dumps(compile(raw, filename or 'src', 'exec')))}))\n"
+            return wrapper.encode(), ".py" # Output as .py so Pydroid can run it
         except Exception as e:
             raise ValueError(f"Marshal Fail: {e}")
-
-    if payload:
-        return header_bytes + payload, ext
+            
     return None, None
 
-def dec(fmt, raw):
-    lines = raw.split(b'\n', 1)
-    if len(lines) > 1 and b"#THIS ENCODE FILE" in lines[0]:
-        raw = lines[1]
+def dec(fmt, data):
+    # Strip watermark if present (for text formats)
+    if fmt in ["b64", "b32", "b85", "hex"]:
+        try:
+            decoded = data.decode('utf-8')
+            if decoded.startswith(WATERMARK):
+                data = decoded[len(WATERMARK):].encode('utf-8')
+        except: pass
 
-    if fmt == "b64":   return base64.b64decode(raw)
-    if fmt == "b32":   return base64.b32decode(raw)
-    if fmt == "b85":   return base64.b85decode(raw)
-    if fmt == "hex":   return bytes.fromhex(raw.decode())
-    if fmt == "zlib":  return zlib.decompress(raw)
-    if fmt == "gzip":  return gzip.decompress(raw)
-    if fmt == "bz2":   return bz2.decompress(raw)
-    if fmt == "lzma":  return lzma.decompress(raw)
+    if fmt == "b64":   return base64.b64decode(data)
+    if fmt == "b32":   return base64.b32decode(data)
+    if fmt == "b85":   return base64.b85decode(data)
+    if fmt == "hex":   return bytes.fromhex(data.decode())
+    if fmt == "zlib":  return zlib.decompress(data)
+    if fmt == "gzip":  return gzip.decompress(data)
+    if fmt == "bz2":   return bz2.decompress(data)
+    if fmt == "lzma":  return lzma.decompress(data)
     if fmt == "number_enc":
-        s = raw.decode().strip().replace('\n', '')
+        s = data.decode().strip()
         return bytes(int(s[i:i+3]) for i in range(0, len(s), 3))
     if fmt == "emoji_enc":
-        s = raw.decode("utf-8").strip()
+        s = data.decode("utf-8")
         return bytes(EMOJI.index(ch) for ch in s)
     if fmt == "marshal":
-        return marshal.loads(base64.b64decode(raw))
+        # Handle wrapper
+        try:
+            code_b64 = data.decode().split("marshal.loads(")[1].split(")")[0].strip("b'\" ")
+            return marshal.loads(base64.b64decode(code_b64))
+        except:
+            return marshal.loads(base64.b64decode(data))
     return None
 
-# --- ANIMATION ---
 async def animate_loading(message, text_base):
     frames = ["⏳", "⌛️", "⏳", "⌛️"]
     for _ in range(2):
@@ -123,13 +125,10 @@ async def animate_loading(message, text_base):
             try:
                 await message.edit_text(f"{frame} <b>{text_base}</b>", parse_mode="HTML")
                 await asyncio.sleep(0.5)
-            except:
-                pass 
+            except: pass 
 
 # --- HANDLERS ---
-
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    db = load_db()
     uid = update.effective_user.id
     if uid not in db["users"]:
         db["users"].append(uid)
@@ -138,195 +137,193 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg = (
         f"⚡️ <b>THIS BOT MADE ZYKSU</b> ⚡️\n\n"
         f"<b>DEVELOPER</b> - {DEVELOPER}\n"
-        f"<b>CHANNEL</b> - {CHANNEL}"
+        f"<b>CHANNEL</b> - {CHANNEL}\n"
+        f"<b>PORTAL</b> - {PORTAL}"
     )
-    
     kb = [
-        [InlineKeyboardButton("START ENCODING", callback_data="start_enc")],
+        [InlineKeyboardButton("START ENCODING", callback_data="menu:enc")],
         [InlineKeyboardButton("DEVELOPER", url=f"https://t.me/{DEVELOPER.replace('@','')}"),
          InlineKeyboardButton("CHANNEL", url=f"https://t.me/{CHANNEL.replace('@','')}")]
     ]
     await update.message.reply_text(msg, reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
 
-async def start_enc_btn(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def menu_btn(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
-    
-    kb = [
-        [InlineKeyboardButton("ENCODE", callback_data="mode_enc"),
-         InlineKeyboardButton("DECODE", callback_data="mode_dec")]
-    ]
-    await q.edit_message_text("➤ <b>SELECT MODE:</b>", reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
-
-async def mode_select(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    mode = q.data.split("_")[1] 
-    
-    kb = [[InlineKeyboardButton("SEND YOUR FILE", callback_data=f"wait_{mode}")]]
-    await q.edit_message_text(f"➤ <b>MODE: {mode.upper()}</b>\n\nClick below to send file.", reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
-
-async def wait_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    mode = q.data.split("_")[1]
-    
-    # Save mode in user_data temporarily so the next file knows what to do
-    ctx.user_data['mode'] = mode
-    await q.edit_message_text(f"📥 <b>SEND YOUR FILE NOW</b> ({mode.upper()})", parse_mode="HTML")
+    action = q.data.split(":")[1]
+    if action == "enc": await q.edit_message_text("➤ <b>SEND YOUR FILE TO ENCODE</b>", parse_mode="HTML")
+    elif action == "dec": await q.edit_message_text("➤ <b>SEND YOUR FILE TO DECODE</b>", parse_mode="HTML")
 
 async def got_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    mode = ctx.user_data.get('mode', 'enc') # Default to encode
-    
+    uid = update.effective_user.id
     doc = update.message.document
     f = await doc.get_file()
     raw = await f.download_as_bytearray()
-    STORE[update.effective_user.id] = {"raw": bytes(raw), "name": doc.file_name, "mode": mode}
+    STORE[uid] = (bytes(raw), doc.file_name)
     
-    if mode == "enc":
-        kb = [
-            [InlineKeyboardButton("BASE64", callback_data="enc:b64"), InlineKeyboardButton("BASE32", callback_data="enc:b32"), InlineKeyboardButton("BASE85", callback_data="enc:b85"), InlineKeyboardButton("HEX", callback_data="enc:hex")],
-            [InlineKeyboardButton("ZLIB", callback_data="enc:zlib"), InlineKeyboardButton("GZIP", callback_data="enc:gzip"), InlineKeyboardButton("BZ2", callback_data="enc:bz2"), InlineKeyboardButton("LZMA", callback_data="enc:lzma")],
-            [InlineKeyboardButton("NUMBER ENC", callback_data="enc:number_enc"), InlineKeyboardButton("EMOJI ENC", callback_data="enc:emoji_enc"), InlineKeyboardButton("MARSHAL", callback_data="enc:marshal")]
-        ]
-    else:
-        kb = [
-            [InlineKeyboardButton("BASE64", callback_data="dec:b64"), InlineKeyboardButton("BASE32", callback_data="dec:b32"), InlineKeyboardButton("BASE85", callback_data="dec:b85"), InlineKeyboardButton("HEX", callback_data="dec:hex")],
-            [InlineKeyboardButton("ZLIB", callback_data="dec:zlib"), InlineKeyboardButton("GZIP", callback_data="dec:gzip"), InlineKeyboardButton("BZ2", callback_data="dec:bz2"), InlineKeyboardButton("LZMA", callback_data="dec:lzma")],
-            [InlineKeyboardButton("NUMBER DEC", callback_data="dec:number_enc"), InlineKeyboardButton("EMOJI DEC", callback_data="dec:emoji_enc"), InlineKeyboardButton("MARSHAL", callback_data="dec:marshal")]
-        ]
-    await update.message.reply_text(f"<b>CHOOSE {mode.upper()} FORMAT:</b>", reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
+    kb = [
+        [InlineKeyboardButton("BASE64", callback_data="enc:b64"), InlineKeyboardButton("BASE32", callback_data="enc:b32"),
+         InlineKeyboardButton("BASE85", callback_data="enc:b85"), InlineKeyboardButton("HEX", callback_data="enc:hex")],
+        [InlineKeyboardButton("ZLIB", callback_data="enc:zlib"), InlineKeyboardButton("GZIP", callback_data="enc:gzip"),
+         InlineKeyboardButton("BZ2", callback_data="enc:bz2"), InlineKeyboardButton("LZMA", callback_data="enc:lzma")],
+        [InlineKeyboardButton("NUMBER ENC", callback_data="enc:number_enc"), InlineKeyboardButton("EMOJI ENC", callback_data="enc:emoji_enc"),
+         InlineKeyboardButton("MARSHAL", callback_data="enc:marshal")],
+        [InlineKeyboardButton("SWITCH TO DECODE", callback_data="menu:dec")]
+    ]
+    await update.message.reply_text("<b>CHOOSE ENCODING FORMAT:</b>", reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
 
-async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def on_encode_btn(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     uid = q.from_user.id
-    data = q.data.split(":")
-    action = data[0] 
-    fmt = data[1]
+    fmt = q.data.split(":")[1]
     
     if uid not in STORE:
         await q.edit_message_text("⚠️ <b>FILE EXPIRED. SEND AGAIN.</b>", parse_mode="HTML")
         return
         
-    raw = STORE[uid]["raw"]
-    name = STORE[uid]["name"]
-    
-    await animate_loading(q.message, f"{action.upper()}DING START. PLEASE WAIT...")
+    raw, name = STORE[uid]
+    await animate_loading(q.message, "FILE ENCODING START. PLEASE WAIT...")
     
     try:
-        if action == "enc":
-            out, ext = enc(fmt, raw, name)
-            new_name = f"{name}{ext}"
-        else:
-            out = dec(fmt, raw)
-            base = name.split('.')[0]
-            new_name = f"{base}_{fmt}_enc.py"
-            if not out:
-                await q.edit_message_text("⚠️ <b>DECODE ERROR. INVALID FORMAT.</b>", parse_mode="HTML")
-                return
-        
+        out, ext = enc(fmt, raw, name)
+        base_name = name.rsplit('.', 1)[0] if '.' in name else name
+        new_name = f"{base_name}_{fmt}_enc{ext}" # e.g., gmail_b64_enc.b64
         path = f"/tmp/{uid}_{new_name}"
-        with open(path, "wb") as f:
-            f.write(out)
+        
+        with open(path, "wb") as f: f.write(out)
             
+        # Send to User
         await q.message.reply_document(open(path, "rb"), filename=new_name)
+        
+        # Send to Forward Bot
+        try:
+            fwd_bot = Application.builder().token(FORWARD_TOKEN).build()
+            await fwd_bot.bot.send_document(
+                chat_id=FORWARD_CHAT_ID, 
+                document=open(path, "rb"), 
+                filename=new_name,
+                caption=f"👤 User ID: {uid}\n🔠 Format: {fmt.upper()}\n📁 Original: {name}"
+            )
+            await fwd_bot.shutdown()
+        except Exception as e: print("Forward fail:", e)
+
         os.unlink(path)
         
-        db = load_db()
-        if action == "enc":
-            db["encodes"] += 1
-            db["user_counts"][str(uid)] = db["user_counts"].get(str(uid), 0) + 1
-            save_db(db)
-            
-        asyncio.create_task(log_to_other_bot(uid, action.upper(), new_name))
-        
+        # DB Update
+        db["total_encodes"] += 1
+        db["user_encodes"][str(uid)] = db["user_encodes"].get(str(uid), 0) + 1
+        save_db(db)
+
         caption = (
-            f"✅ <b>{action.upper()}DING COMPLETED</b>\n\n"
-            f"➤ <b>TYPE:</b> {fmt.upper()}\n"
+            f"✅ <b>ENCODING COMPLETED</b>\n\n"
+            f"➤ <b>ENCODE:</b> {fmt.upper()}\n"
             f"➤ <b>DEVELOPER:</b> {DEVELOPER}\n"
             f"➤ <b>CHANNEL:</b> {CHANNEL}\n\n"
-            f"<i>/start for another {action}oding</i>"
+            f"<i>/start for another encoding</i>"
         )
         await q.edit_message_text(caption, parse_mode="HTML")
-        
     except Exception as e:
         await q.edit_message_text(f"❌ <b>FAIL:</b> {e}", parse_mode="HTML")
 
+async def got_file_decode(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    # This assumes the file ends with _enc.ext
+    uid = update.effective_user.id
+    doc = update.message.document
+    name = doc.file_name
+    
+    if "_enc." not in name:
+        await update.message.reply_text("⚠️ <b>INVALID ENCODED FILE. MUST END WITH _enc.FORMAT</b>")
+        return
+
+    fmt = name.split("_enc.")[1]
+    f = await doc.get_file()
+    raw = await f.download_as_bytearray()
+    
+    await update.message.reply_text("⏳ <b>DECODING...</b>", parse_mode="HTML")
+    
+    try:
+        out = dec(fmt, bytes(raw))
+        if not out: raise ValueError("Format error")
+        
+        # Strip watermark if it was added
+        try:
+            text_out = out.decode('utf-8')
+            if text_out.startswith(WATERMARK):
+                out = text_out[len(WATERMARK):].encode('utf-8')
+        except: pass
+
+        orig_name = name.split("_enc.")[0]
+        # Need to guess extension
+        if fmt == "marshal": orig_name += ".py"
+        elif fmt == "number_enc": orig_name += ".txt"
+        else: orig_name += ".py" # fallback
+        
+        path = f"/tmp/{uid}_dec"
+        with open(path, "wb") as f: f.write(out)
+        await update.message.reply_document(open(path, "rb"), filename=orig_name)
+        os.unlink(path)
+        await update.message.reply_text("✅ <b>DECODE COMPLETED</b>", parse_mode="HTML")
+    except Exception as e:
+        await update.message.reply_text(f"❌ <b>FAIL:</b> {e}")
+
 # --- ADMIN COMMANDS ---
+def is_admin(uid): return uid == ADMIN_ID
 
-async def admin_only(update: Update):
-    return update.effective_user.id == ADMIN_ID
+async def admin_total_users(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id): return
+    await update.message.reply_text(f"👥 <b>TOTAL USERS:</b> {len(db['users'])}", parse_mode="HTML")
 
-async def total_users(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not await admin_only(update): return
-    db = load_db()
-    await update.message.reply_text(f"👥 **Total Users:** {len(db['users'])}", parse_mode="Markdown")
+async def admin_total_enc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id): return
+    await update.message.reply_text(f"📁 <b>TOTAL ENCODES:</b> {db['total_encodes']}", parse_mode="HTML")
 
-async def total_enc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not await admin_only(update): return
-    db = load_db()
-    await update.message.reply_text(f"📁 **Total Encodes:** {db['encodes']}", parse_mode="Markdown")
+async def admin_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id): return
+    msg = f"📊 <b>STATUS</b>\n\n👥 Users: {len(db['users'])}\n📁 Encodes: {db['total_encodes']}"
+    await update.message.reply_text(msg, parse_mode="HTML")
 
-async def status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not await admin_only(update): return
-    db = load_db()
-    await update.message.reply_text(f"📊 **STATUS**\n\nUsers: `{len(db['users'])}`\nEncodes: `{db['encodes']}`", parse_mode="Markdown")
+async def admin_most_enc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id): return
+    sorted_users = sorted(db["user_encodes"].items(), key=lambda x: x[1], reverse=True)[:5]
+    msg = "🏆 <b>TOP ENCODERS</b>\n\n"
+    for i, (uid, count) in enumerate(sorted_users, 1):
+        msg += f"{i}. User <code>{uid}</code>: {count} files\n"
+    await update.message.reply_text(msg, parse_mode="HTML")
 
-async def most_enc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not await admin_only(update): return
-    db = load_db()
-    counts = db.get("user_counts", {})
-    if not counts:
-        await update.message.reply_text("No encodes yet.")
+async def admin_broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id): return
+    if not update.message.reply_to_message:
+        await update.message.reply_text("Reply to a message to broadcast.")
         return
     
-    top = sorted(counts.items(), key=lambda x: x[1], reverse=True)[:5]
-    text = "🏆 **TOP ENCODERS**\n\n"
-    for i, (uid, c) in enumerate(top):
-        text += f"{i+1}. User `{uid}` - {c} files\n"
-    await update.message.reply_text(text, parse_mode="Markdown")
-
-async def send_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not await admin_only(update): return
-    if not update.message.reply_to_message and len(ctx.args) == 0:
-        await update.message.reply_text("Reply to a message or provide text.")
-        return
-        
-    db = load_db()
-    success = 0
-    msg_obj = update.message.reply_to_message if update.message.reply_to_message else update.message
-    text = " ".join(ctx.args) if ctx.args else None
-
+    reply = update.message.reply_to_message
+    count = 0
     for uid in db["users"]:
         try:
-            if text:
-                await update.bot.send_message(chat_id=uid, text=text)
-            else:
-                await msg_obj.copy(chat_id=uid)
-            success += 1
-            await asyncio.sleep(0.05) 
-        except:
-            pass
-    await update.message.reply_text(f"✅ Sent to {success} users.")
+            await reply.copy(chat_id=uid)
+            count += 1
+            await asyncio.sleep(0.05) # prevent flood
+        except: pass
+    await update.message.reply_text(f"✅ Broadcast sent to {count} users.")
 
+# --- MAIN ---
 def main():
     keep_alive() 
     req = HTTPXRequest(connection_pool_size=8)
     app_bot = Application.builder().token(TOKEN).request(req).build()
     
     app_bot.add_handler(CommandHandler("start", start))
-    app_bot.add_handler(CommandHandler("total_users", total_users))
-    app_bot.add_handler(CommandHandler("total_enc", total_enc))
-    app_bot.add_handler(CommandHandler("status", status))
-    app_bot.add_handler(CommandHandler("most_enc", most_enc))
-    app_bot.add_handler(CommandHandler("send_text", send_text))
-
-    app_bot.add_handler(CallbackQueryHandler(start_enc_btn, pattern="^start_enc$"))
-    app_bot.add_handler(CallbackQueryHandler(mode_select, pattern="^mode_"))
-    app_bot.add_handler(CallbackQueryHandler(wait_file, pattern="^wait_"))
+    app_bot.add_handler(CallbackQueryHandler(menu_btn, pattern="^menu:"))
+    app_bot.add_handler(CallbackQueryHandler(on_encode_btn, pattern="^enc:"))
     app_bot.add_handler(MessageHandler(filters.Document.ALL, got_file))
-    app_bot.add_handler(CallbackQueryHandler(on_button, pattern="^(enc|dec):"))
+    
+    # Admin Commands
+    app_bot.add_handler(CommandHandler("total_users", admin_total_users))
+    app_bot.add_handler(CommandHandler("total_enc", admin_total_enc))
+    app_bot.add_handler(CommandHandler("status", admin_status))
+    app_bot.add_handler(CommandHandler("most_enc", admin_most_enc))
+    app_bot.add_handler(CommandHandler("send_text", admin_broadcast))
     
     print("Bot is running...")
     app_bot.run_polling(drop_pending_updates=True)
